@@ -238,6 +238,8 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-c", DoCompilation),
     take_arg!("-fcallgraph-info", OsString, Concatenated(b'='), TooHard),
     take_arg!("-fdiagnostics-color", OsString, Concatenated(b'='), DiagnosticsColor),
+    // Leaves sccache's own preprocessor run incomplete (#embed, -imacros, __TIME__).
+    flag!("-fdirectives-only", TooHardFlag),
     // Old: gcc/clang header module flag.
     flag!("-fmodules", TooHardFlag),
     // New: C++20 gcc modules flag.
@@ -442,6 +444,14 @@ where
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
             Some(PedanticFlag) => pedantic_flag = true,
+            Some(PreprocessorArgument(value))
+                if matches!(arg.flag_str(), Some("-Wp" | "-Xpreprocessor"))
+                    && value.to_str().unwrap_or_default().split(',').any(|item| {
+                        ["-fdirectives-only", "-frewrite-includes"].contains(&item)
+                    }) =>
+            {
+                cannot_cache!("-fdirectives-only or -frewrite-includes")
+            }
             // standard values vary, but extension values all start with "gnu"
             Some(Standard(version)) => language_extensions = version.starts_with("gnu"),
             Some(SplitDwarf) => split_dwarf = true,
@@ -1501,6 +1511,35 @@ mod test {
                 "--sysroot=/opt/sysroot"
             ])
         );
+    }
+
+    // sccache's own preprocessor run would leave out what -fdirectives-only skips.
+    #[test]
+    fn test_parse_arguments_user_directives_only() {
+        for args in [
+            stringvec!["-c", "foo.c", "-o", "foo.o", "-fdirectives-only"],
+            stringvec!["-c", "foo.c", "-o", "foo.o", "-Wp,-DFOO,-fdirectives-only"],
+            stringvec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-Xpreprocessor",
+                "-fdirectives-only"
+            ],
+        ] {
+            assert!(
+                matches!(
+                    parse_arguments_(args.clone(), false),
+                    CompilerArguments::CannotCache(_, _)
+                ),
+                "{args:?}"
+            );
+        }
+        assert!(matches!(
+            parse_arguments_(stringvec!["-c", "foo.c", "-o", "foo.o", "-Wp,-DFOO"], false),
+            CompilerArguments::Ok(_)
+        ));
     }
 
     #[test]

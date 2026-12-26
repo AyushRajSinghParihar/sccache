@@ -229,7 +229,15 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-MT", OsString, CanBeSeparated, DepTarget),
     flag!("-Wno-unknown-cuda-version", PassThroughFlag),
     flag!("-Wno-unused-parameter", PassThroughFlag),
+    // These take the next argument, which must not be split off from them.
+    take_arg!("-Xanalyzer", OsString, Separated, PassThrough),
     take_arg!("-Xclang", OsString, Separated, XClang),
+    take_arg!("-Xcuda-fatbinary", OsString, Separated, PassThrough),
+    take_arg!("-Xcuda-ptxas", OsString, Separated, PassThrough),
+    take_arg!("-Xoffload-linker", OsString, Separated, PassThrough),
+    take_arg!("-Xopenmp-target", OsString, Separated, PassThrough),
+    // -Xopenmp-target=<triple> <arg> also takes the next argument.
+    take_arg!("-Xopenmp-target=", OsString, Concatenated, TooHard),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
     take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
@@ -286,6 +294,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     // Note: this overrides the -fprofile-use option in gcc.rs.
     take_arg!("-fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     take_arg!("-frandomize-layout-seed-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    // Leaves sccache's own preprocessor run incomplete (#embed, -imacros, __TIME__).
+    flag!("-frewrite-includes", TooHardFlag),
     take_arg!("-fsanitize-blacklist", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fsanitize-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fsanitize-system-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -460,6 +470,62 @@ mod test {
         );
         assert!(a.preprocessor_args.is_empty());
         assert!(a.common_args.is_empty());
+    }
+
+    // Options that take the next argument keep it, and the source file is
+    // not taken for one's value.
+    #[test]
+    fn test_parse_arguments_x_options_take_the_next_argument() {
+        for flag in [
+            "-Xanalyzer",
+            "-Xcuda-fatbinary",
+            "-Xcuda-ptxas",
+            "-Xoffload-linker",
+            "-Xopenmp-target",
+        ] {
+            let a = parses!("-c", "foo.c", "-o", "foo.o", flag, "-v");
+            assert_eq!(Some("foo.c"), a.input.to_str(), "{flag}");
+            assert_eq!(ovec![flag, "-v"], a.common_args, "{flag}");
+            // The value is not a second input either.
+            let a = parses!("-c", flag, "bar.c", "foo.c", "-o", "foo.o");
+            assert_eq!(Some("foo.c"), a.input.to_str(), "{flag}");
+        }
+        assert_eq!(
+            CompilerArguments::CannotCache("-Xopenmp-target=", None),
+            parse_arguments_(stringvec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-Xopenmp-target=nvptx64",
+                "-march=sm_80"
+            ])
+        );
+    }
+
+    // sccache's own preprocessor run would leave out what these skip.
+    #[test]
+    fn test_parse_arguments_user_rewrite_includes() {
+        for args in [
+            stringvec!["-c", "foo.c", "-o", "foo.o", "-frewrite-includes"],
+            stringvec!["-c", "foo.c", "-o", "foo.o", "-Wp,-frewrite-includes"],
+            stringvec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-Xpreprocessor",
+                "-frewrite-includes"
+            ],
+        ] {
+            assert!(
+                matches!(
+                    parse_arguments_(args.clone()),
+                    CompilerArguments::CannotCache(_, _)
+                ),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
