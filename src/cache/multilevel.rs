@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::disk::DiskCache;
 use crate::cache::{Cache, CacheMode, CacheStorage, CacheWrite, Storage};
@@ -320,6 +320,11 @@ impl MultiLevelStats {
 ///
 /// Configure via SCCACHE_MULTILEVEL_CHAIN="disk,redis,s3" environment variable.
 /// See docs/MultiLevel.md for details.
+/// How much of the cache entries, in KiB, detached writes to the slower levels
+/// may hold at once. The client gets its reply before they finish, so nothing
+/// else stops them from piling up behind a slow remote level.
+const BACKGROUND_WRITE_BUDGET_KIB: u32 = 256 * 1024;
+
 pub struct MultiLevelStorage {
     levels: Vec<Arc<dyn Storage>>,
     write_error_policy: WriteErrorPolicy,
@@ -331,6 +336,9 @@ pub struct MultiLevelStorage {
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
     basedirs: Vec<Vec<u8>>,
+    /// What is left of [`BACKGROUND_WRITE_BUDGET_KIB`].
+    background_budget: Arc<Semaphore>,
+    background_budget_kib: u32,
 }
 
 impl MultiLevelStorage {
@@ -370,7 +378,28 @@ impl MultiLevelStorage {
             level_modes,
             atomic_stats,
             basedirs,
+            background_budget: Arc::new(Semaphore::new(BACKGROUND_WRITE_BUDGET_KIB as usize)),
+            background_budget_kib: BACKGROUND_WRITE_BUDGET_KIB,
         }
+    }
+
+    #[cfg(test)]
+    fn with_background_budget_kib(mut self, kib: u32) -> Self {
+        self.background_budget = Arc::new(Semaphore::new(kib as usize));
+        self.background_budget_kib = kib;
+        self
+    }
+
+    /// Reserve room for a detached write of `len` bytes, or `None` if the
+    /// budget is used up, in which case the write is skipped rather than
+    /// holding up compiles behind a stalled level.
+    fn reserve_background_write(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(len.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.background_budget_kib);
+        Arc::clone(&self.background_budget)
+            .try_acquire_many_owned(kib)
+            .ok()
     }
 
     /// Get a snapshot of current multi-level cache statistics.
@@ -533,12 +562,17 @@ impl MultiLevelStorage {
         );
 
         for backfill_idx in 0..hit_level {
+            let Some(permit) = self.reserve_background_write(raw_bytes.len()) else {
+                debug!("Too many pending background writes, not backfilling level {backfill_idx}");
+                continue;
+            };
             let key = key.to_owned();
             let raw_bytes = raw_bytes.clone();
             let level = Arc::clone(&self.levels[backfill_idx]);
             let stats = self.atomic_stats.get(backfill_idx).map(Arc::clone);
 
             tokio::spawn(async move {
+                let _permit = permit;
                 match Self::write_entry_from_bytes(&level, &key, &raw_bytes).await {
                     Ok(_) => {
                         trace!(
@@ -573,12 +607,18 @@ impl MultiLevelStorage {
                 continue;
             }
 
+            let stats_arc = self.atomic_stats.get(idx).map(Arc::clone);
+            let Some(permit) = self.reserve_background_write(data.len()) else {
+                debug!("Too many pending background writes, skipping write to level {idx}");
+                inc_stat!(stats_arc.as_deref(), write_failures, 1);
+                continue;
+            };
             let data = data.clone();
             let key = key.to_string();
             let level = Arc::clone(level);
-            let stats_arc = self.atomic_stats.get(idx).map(Arc::clone);
 
             tokio::spawn(async move {
+                let _permit = permit;
                 let start = Instant::now();
                 match Self::write_entry_from_bytes(&level, &key, &data).await {
                     Ok(_) => {

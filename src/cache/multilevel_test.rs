@@ -2021,3 +2021,81 @@ fn test_put_does_not_recheck_a_tolerated_failing_level() {
     assert_eq!(levels[1].check_calls(), 1);
     assert_eq!(levels[1].puts(), 10);
 }
+
+/// A level whose writes never finish, like a stalled remote.
+struct StalledStorage {
+    started: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl CacheStorage for StalledStorage {
+    async fn get(&self, _key: &str) -> Result<Cache> {
+        Ok(Cache::Miss)
+    }
+
+    async fn put(&self, _key: &str, _entry: CacheWrite) -> Result<Duration> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn put_raw(&self, _key: &str, _data: Bytes) -> Result<Duration> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn check(&self) -> Result<CacheMode> {
+        Ok(CacheMode::ReadWrite)
+    }
+
+    fn location(&self) -> String {
+        "Stalled".to_string()
+    }
+
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl PreprocessorCacheStorage for StalledStorage {}
+
+/// Writes to a level that doesn't keep up are skipped once the entries they
+/// hold use up the budget, instead of piling up in memory.
+#[test]
+fn test_background_writes_to_a_stalled_level_are_bounded() {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cache_l0 = Arc::new(InMemoryStorage::new());
+    let cache_l1 = Arc::new(StalledStorage {
+        started: Arc::clone(&started),
+    });
+    let storage = MultiLevelStorage::with_write_error_policy(
+        vec![cache_l0 as Arc<dyn Storage>, cache_l1 as Arc<dyn Storage>],
+        WriteErrorPolicy::L0,
+    )
+    .with_background_budget_kib(3);
+
+    runtime.block_on(async {
+        for i in 0..10 {
+            let mut entry = CacheWrite::new();
+            entry.put_stdout(b"some output").unwrap();
+            storage.put(&format!("key{i}"), entry).await.unwrap();
+        }
+        // Let the spawned writes start.
+        sleep(Duration::from_millis(100)).await;
+    });
+
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(storage.stats().0[1].write_failures, 7);
+}
