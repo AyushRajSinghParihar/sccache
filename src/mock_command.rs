@@ -215,26 +215,46 @@ pub struct AsyncCommand {
     share_jobserver: bool,
 }
 
-/// Whether the environment set on `cmd` hands it a jobserver opened by path
+/// The jobserver the environment set on `cmd` names by path
 /// (`--jobserver-auth=fifo:PATH`, as GNU make 4.4+ and Cargo pass on), which,
-/// unlike inherited pipe descriptors, any process can reopen.
-fn names_fifo_jobserver(cmd: &Command) -> bool {
+/// unlike inherited pipe descriptors, any process can reopen: the variable it
+/// is in, and that argument.
+fn fifo_jobserver(cmd: &Command) -> Option<(&'static str, &str)> {
     // The variables `jobserver::Client::from_env` reads, in its order.
     // `CARGO_MAKEFLAGS` never reaches the server: the client drops it from the
     // environment it sends, so in practice the fifo comes through `MAKEFLAGS`.
-    ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
-        .iter()
+    let (var, flags) = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
+        .into_iter()
         .find_map(|var| {
             cmd.get_envs()
-                .find(|(key, _)| key == var)
+                .find(|(key, _)| *key == var)
                 .and_then(|(_, value)| value)
-        })
-        .and_then(OsStr::to_str)
-        .is_some_and(|flags| {
-            flags
-                .split_ascii_whitespace()
-                .any(|arg| arg.starts_with("--jobserver-auth=fifo:"))
-        })
+                .map(|value| (var, value))
+        })?;
+    let auth = flags
+        .to_str()?
+        .split_ascii_whitespace()
+        .find(|arg| arg.starts_with("--jobserver-auth=fifo:"))?;
+    Some((var, auth))
+}
+
+/// Whether this process can open the jobserver fifo at `path`. If it can't
+/// (a private /tmp, another user, a stale path), neither can the child.
+#[cfg(unix)]
+fn can_open_fifo(path: &str) -> bool {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .is_ok()
+}
+
+#[cfg(not(unix))]
+fn can_open_fifo(_path: &str) -> bool {
+    false
 }
 
 impl AsyncCommand {
@@ -321,10 +341,19 @@ impl RunCommand for AsyncCommand {
         // sccache, so it stays within that build's (or a system-wide) limit
         // instead of getting our private pool.
         let mut shared = false;
-        if !(self.share_jobserver && names_fifo_jobserver(&inner)) {
-            inner.env_remove("MAKEFLAGS");
-            inner.env_remove("MFLAGS");
-            inner.env_remove("CARGO_MAKEFLAGS");
+        let fifo = fifo_jobserver(&inner)
+            .filter(|_| self.share_jobserver)
+            .filter(|(_, auth)| can_open_fifo(&auth["--jobserver-auth=fifo:".len()..]))
+            .map(|(var, auth)| (var, auth.to_owned()));
+        // Only the jobserver is passed on: the rest of the build's make flags
+        // (variables given on make's command line, among others) would show up
+        // in a jobserver warning, which would be cached and replayed.
+        inner.env_remove("MAKEFLAGS");
+        inner.env_remove("MFLAGS");
+        inner.env_remove("CARGO_MAKEFLAGS");
+        if let Some((var, auth)) = fifo {
+            inner.env(var, auth);
+        } else {
             // `configure` registers a `pre_exec` closure to clear `CLOEXEC` on
             // the jobserver's file descriptors, and any `pre_exec` makes `std`
             // fall back from `posix_spawn` to `fork`+`exec`. Almost nothing
@@ -915,23 +944,48 @@ mod test {
     #[test]
     #[cfg(unix)]
     fn share_jobserver_keeps_a_fifo_jobserver() {
-        let flags = "-j8 --jobserver-auth=fifo:/tmp/GMfifo1234";
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("GMfifo1234");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let auth = format!("--jobserver-auth=fifo:{}", fifo.display());
+        let flags = format!("-j8 {auth} -- VAR=secret");
         // The client strips `CARGO_MAKEFLAGS`, so the fifo normally arrives
-        // through `MAKEFLAGS`; both are honoured.
+        // through `MAKEFLAGS`; both are honoured. Only the jobserver is kept.
         assert_eq!(
-            child_makeflags_given("MAKEFLAGS", flags, true),
-            (String::new(), flags.to_owned())
+            child_makeflags_given("MAKEFLAGS", &flags, true),
+            (String::new(), auth.clone())
         );
         assert_eq!(
-            child_makeflags_given("CARGO_MAKEFLAGS", flags, true),
-            (flags.to_owned(), String::new())
+            child_makeflags_given("CARGO_MAKEFLAGS", &flags, true),
+            (auth.clone(), String::new())
         );
         for var in ["MAKEFLAGS", "CARGO_MAKEFLAGS"] {
             assert_eq!(
-                child_makeflags_given(var, flags, false),
+                child_makeflags_given(var, &flags, false),
                 (String::new(), String::new()),
                 "a child that doesn't ask for a jobserver still gets none"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn share_jobserver_replaces_a_fifo_jobserver_it_cannot_open() {
+        let flags = "-j8 --jobserver-auth=fifo:/nonexistent/GMfifo1234 -- VAR=secret";
+        for var in ["MAKEFLAGS", "CARGO_MAKEFLAGS"] {
+            let (cargo_makeflags, makeflags) = child_makeflags_given(var, flags, true);
+            assert_eq!(makeflags, "", "the build's MAKEFLAGS is dropped");
+            assert!(
+                !cargo_makeflags.contains("fifo:") && !cargo_makeflags.contains("secret"),
+                "the child gets our jobserver instead: {cargo_makeflags:?}"
+            );
+            assert!(cargo_makeflags.contains("--jobserver-auth="));
         }
     }
 
@@ -958,20 +1012,27 @@ mod test {
             for (key, value) in vars {
                 cmd.env(key, value);
             }
-            names_fifo_jobserver(&cmd)
+            fifo_jobserver(&cmd).map(|(var, auth)| (var, auth.to_owned()))
         };
-        assert!(names(&[(
-            "CARGO_MAKEFLAGS",
-            "--jobserver-auth=fifo:/dev/x"
-        )]));
-        assert!(names(&[("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/dev/x")]));
-        assert!(!names(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]));
-        assert!(!names(&[]));
+        let auth = || "--jobserver-auth=fifo:/dev/x".to_owned();
+        assert_eq!(
+            names(&[("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/dev/x")]),
+            Some(("CARGO_MAKEFLAGS", auth()))
+        );
+        assert_eq!(
+            names(&[("MAKEFLAGS", " -j8 --jobserver-auth=fifo:/dev/x")]),
+            Some(("MAKEFLAGS", auth()))
+        );
+        assert_eq!(names(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]), None);
+        assert_eq!(names(&[]), None);
         // `CARGO_MAKEFLAGS` wins, as in `jobserver::Client::from_env`.
-        assert!(!names(&[
-            ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"),
-            ("MAKEFLAGS", "--jobserver-auth=fifo:/dev/x"),
-        ]));
+        assert_eq!(
+            names(&[
+                ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"),
+                ("MAKEFLAGS", "--jobserver-auth=fifo:/dev/x"),
+            ]),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]

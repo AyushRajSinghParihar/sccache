@@ -2738,6 +2738,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
             // Convert the paths of some important environment variables
             let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
+            // The build server's rustc can't reach the client's jobserver, and
+            // would quote these whole in its warning about it.
+            env_vars
+                .retain(|(k, _)| !["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].contains(&k.as_str()));
             let mut changed_out_dir: Option<PathBuf> = None;
             for (k, v) in env_vars.iter_mut() {
                 match k.as_str() {
