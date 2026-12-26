@@ -625,7 +625,7 @@ where
             let outputs = self.parsed_args.outputs.clone();
             let args_cwd = cwd.clone();
 
-            let mut preprocessor_result = result.or_else(move |err| {
+            let preprocessor_result = result.or_else(move |err| {
                 // Errors remove all traces of potential output.
                 debug!("removing files {:?}", outputs);
 
@@ -668,7 +668,7 @@ where
                 if !process_preprocessed_file(
                     &absolute_input_path,
                     &cwd,
-                    &mut preprocessor_result.stdout,
+                    &preprocessor_result.stdout,
                     &mut include_files,
                     preprocessor_cache_mode_config,
                     start_of_compilation,
@@ -827,7 +827,7 @@ fn read_preprocessor_cache_entry(
 fn process_preprocessed_file(
     input_file: &Path,
     cwd: &Path,
-    bytes: &mut [u8],
+    bytes: &[u8],
     included_files: &mut HashMap<PathBuf, String>,
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
@@ -955,7 +955,7 @@ fn process_preprocessor_line(
     included_files: &mut HashMap<PathBuf, String>,
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
-    bytes: &mut [u8],
+    bytes: &[u8],
     mut start: usize,
     mut hash_start: usize,
     digest: &mut Digest,
@@ -978,10 +978,12 @@ fn process_preprocessor_line(
             return Ok(ControlFlow::Break((start, hash_start, true)));
         } else if slice.starts_with(HASH_32_COMMAND_LINE_2_NEWLINE) {
             // Bogus wrong line with #32, instead of regular #1:
-            // Replace the line number with the usual one.
+            // Hash the usual line number instead. Only the digest sees the
+            // replacement: the output is hashed for the object key and sent
+            // to build servers as it is.
             digest.update(&bytes[hash_start..start]);
-            start += 1;
-            bytes[start..=start + 2].copy_from_slice(b"# 1");
+            digest.update(b"# 1");
+            start += b"# 32".len();
             hash_start = start;
             slice = &bytes[start..];
         }
@@ -2295,6 +2297,40 @@ mod test {
         assert_eq!(&bytes, &original_bytes);
         assert!(success);
         assert_eq!(include_files.len(), 0);
+    }
+
+    // The GCC 6 line marker workaround changes what the digest sees, not the
+    // output, which is hashed for the object key and sent to build servers.
+    #[test]
+    fn test_gcc6_line_marker_workaround_leaves_the_output_alone() {
+        let input_file = Path::new("tests/test.c");
+        let config = PreprocessorCacheModeConfig {
+            use_preprocessor_cache_mode: true,
+            ..Default::default()
+        };
+        let direct_digest = |bytes: &[u8]| {
+            let mut include_files = HashMap::new();
+            assert!(
+                process_preprocessed_file(
+                    input_file,
+                    Path::new(""),
+                    bytes,
+                    &mut include_files,
+                    config,
+                    std::time::SystemTime::now(),
+                    StandardFsAbstraction,
+                )
+                .unwrap()
+            );
+            include_files
+        };
+        let bogus = b"# 1 \"tests/test.c\"\nint a;\n# 32 \"<command-line>\" 2\nint b;\n";
+        let usual = b"# 1 \"tests/test.c\"\nint a;\n# 1 \"<command-line>\" 2\nint b;\n";
+        let buffer = bogus.to_vec();
+        direct_digest(&buffer);
+        assert_eq!(buffer, bogus);
+        // Both spellings describe the same thing to the preprocessor cache.
+        assert_eq!(direct_digest(bogus), direct_digest(usual));
     }
 
     #[test]
