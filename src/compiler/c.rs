@@ -703,6 +703,9 @@ where
         // use in creating a hash key
         let mut common_and_arch_args = self.parsed_args.common_args.clone();
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        common_and_arch_args.extend(compile_visible_preprocessor_args(
+            &self.parsed_args.preprocessor_args,
+        ));
 
         let key = HashKeyParams::new(
             &self.executable_digest,
@@ -1679,6 +1682,26 @@ static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
 /// The arguments are hashed verbatim, so any that spell out an absolute path -
 /// `-ffile-prefix-map=/home/user/project=.` above all - would tie the cache
 /// entry to one checkout of the tree. See [`strip_basedirs_from_arg`].
+/// The `-Wp,` and `-Xpreprocessor` arguments among `preprocessor_args`. The
+/// driver passes them to the compile as well, where they can change the object
+/// (`-Wp,-funsigned-char`, `-Xpreprocessor -fopenmp`) while the preprocessed
+/// output stays the same, so they belong in the key. Those that only make the
+/// preprocessor write a dependency file are left out.
+fn compile_visible_preprocessor_args(preprocessor_args: &[OsString]) -> Vec<OsString> {
+    let preprocessor_args = crate::compiler::gcc::without_output_files(preprocessor_args);
+    let mut args = vec![];
+    let mut iter = preprocessor_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-Xpreprocessor" {
+            args.push(arg.clone());
+            args.extend(iter.next().cloned());
+        } else if arg.as_encoded_bytes().starts_with(b"-Wp,") {
+            args.push(arg.clone());
+        }
+    }
+    args
+}
+
 pub fn hash_arguments(m: &mut Digest, arguments: &[OsString], basedirs: &[Vec<u8>]) {
     for arg in arguments {
         // Same shape as OsString's own Hash impl: the bytes, then a separator
@@ -1950,6 +1973,38 @@ mod test {
         let h1 = HashKeyParams::new("abcd", Language::C, &args, b"hello world").compute();
         let h2 = HashKeyParams::new("wxyz", Language::C, &args, b"hello world").compute();
         assert_neq!(h1, h2);
+    }
+
+    #[test]
+    fn test_compile_visible_preprocessor_args() {
+        let parsed = match crate::compiler::gcc::parse_arguments(
+            &ovec![
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+                "-DA",
+                "-Wp,-funsigned-char",
+                "-Xpreprocessor",
+                "-fopenmp",
+                "-Wp,-MMD,foo.d",
+                "-Xpreprocessor",
+                "-MD",
+                "-Iinclude"
+            ],
+            ".".as_ref(),
+            &crate::compiler::gcc::ARGS[..],
+            false,
+            crate::compiler::c::CCompilerKind::Gcc,
+        ) {
+            CompilerArguments::Ok(parsed) => parsed,
+            o => panic!("Got unexpected parse result: {o:?}"),
+        };
+        assert_eq!(
+            compile_visible_preprocessor_args(&parsed.preprocessor_args),
+            ovec!["-Wp,-funsigned-char", "-Xpreprocessor", "-fopenmp"]
+        );
+        assert!(compile_visible_preprocessor_args(&ovec!["-DA", "-Iinclude"]).is_empty());
     }
 
     #[test]
