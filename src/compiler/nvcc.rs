@@ -36,7 +36,7 @@ use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use itertools::Itertools;
 use log::Level::Trace;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture};
 use std::io::{self, BufRead, Read, Write};
@@ -988,7 +988,7 @@ where
     let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").expect("valid regex");
 
     let mut dryrun_env_vars = Vec::<(OsString, OsString)>::new();
-    let mut dryrun_env_vars_re_map = HashMap::<String, regex::Regex>::new();
+    let mut dryrun_env_var_names = HashSet::<String>::new();
 
     let mut lines = Vec::<(usize, PathBuf, Vec<String>)>::new();
 
@@ -1010,7 +1010,7 @@ where
         let maybe_exe_and_args = fold_env_vars_or_split_into_exe_and_args(
             &is_envvar_line_re,
             &mut dryrun_env_vars,
-            &mut dryrun_env_vars_re_map,
+            &mut dryrun_env_var_names,
             cwd,
             &line,
             host_compiler,
@@ -1064,38 +1064,17 @@ fn select_valid_dryrun_lines(re: &Regex, line: &str) -> Result<String> {
 fn fold_env_vars_or_split_into_exe_and_args(
     re: &Regex,
     env_vars: &mut Vec<(OsString, OsString)>,
-    env_var_re_map: &mut HashMap<String, regex::Regex>,
+    env_var_names: &mut HashSet<String>,
     cwd: &Path,
     line: &str,
     host_compiler: &NvccHostCompiler,
     inherited_env_vars: &[(OsString, OsString)],
 ) -> Result<Option<(PathBuf, Vec<String>)>> {
-    fn envvar_in_shell_format(var: &str) -> String {
-        if cfg!(target_os = "windows") {
-            format!("%{}%", var) // %CICC_PATH%
-        } else {
-            format!("${}", var) // $CICC_PATH
-        }
-    }
-
-    fn envvar_in_shell_format_re(var: &str) -> Regex {
-        Regex::new(
-            &(if cfg!(target_os = "windows") {
-                regex::escape(&envvar_in_shell_format(var))
-            } else {
-                regex::escape(&envvar_in_shell_format(var)) + r"[^\w]"
-            }),
-        )
-        .expect("an escaped literal is a valid regex")
-    }
-
     // Intercept the environment variable lines and add them to the env_vars list
     if let Some(var) = re.captures(line) {
         let (_, [var, val]) = var.extract();
 
-        env_var_re_map
-            .entry(var.to_owned())
-            .or_insert_with_key(|var| envvar_in_shell_format_re(var));
+        env_var_names.insert(var.to_owned());
 
         env_vars.push((var.into(), val.into()));
 
@@ -1122,13 +1101,13 @@ fn fold_env_vars_or_split_into_exe_and_args(
 
     // Expand envvars in nvcc subcommands, i.e. "$CICC_PATH/cicc ..." or "%CICC_PATH%/cicc"
     if let Some(env_vars) = dist::osstring_tuples_to_strings(env_vars) {
-        for (var, val) in env_vars {
-            if let Some(re) = env_var_re_map.get(&var)
-                && re.is_match(&line)
-            {
-                line = line.replace(&envvar_in_shell_format(&var), &val);
+        let mut values = HashMap::new();
+        for (var, val) in &env_vars {
+            if env_var_names.contains(var) {
+                values.entry(var.as_str()).or_insert(val.as_str());
             }
         }
+        line = expand_env_vars(&line, &values)?;
     }
 
     let args = match shlex::split(&line) {
@@ -1157,6 +1136,54 @@ fn fold_env_vars_or_split_into_exe_and_args(
     let exe = which_in(exe, env_path, cwd)?;
 
     Ok(Some((exe.clone(), args.to_vec())))
+}
+
+/// How long a `--dryrun` line may get once its variables are expanded, more
+/// than a command line can be anyway.
+const MAX_EXPANDED_LINE_LEN: usize = 4 << 20;
+
+/// Expand the references to `values` in `line`, as `$NAME` (or `%NAME%` on
+/// Windows), in one pass: the values put in aren't searched for references
+/// again, so the line can't grow multiplicatively.
+fn expand_env_vars(line: &str, values: &HashMap<&str, &str>) -> Result<String> {
+    let mut expanded = String::with_capacity(line.len());
+    let mut rest = line;
+    let sigil = if cfg!(target_os = "windows") {
+        '%'
+    } else {
+        '$'
+    };
+    while let Some(start) = rest.find(sigil) {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let name_len = if cfg!(target_os = "windows") {
+            after.find('%').unwrap_or(0)
+        } else {
+            after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len())
+        };
+        match values.get(&after[..name_len]) {
+            Some(value) if name_len > 0 => {
+                expanded.push_str(value);
+                let end = if cfg!(target_os = "windows") {
+                    name_len + 1
+                } else {
+                    name_len
+                };
+                rest = &after[end..];
+            }
+            _ => {
+                expanded.push(sigil);
+                rest = after;
+            }
+        }
+        if expanded.len() > MAX_EXPANDED_LINE_LEN {
+            bail!("nvcc --dryrun line too long once its variables are expanded");
+        }
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
 }
 
 fn remap_generated_filenames(
@@ -1492,6 +1519,41 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn test_expand_env_vars() {
+        let values = HashMap::from([
+            ("CICC_PATH", "/cuda/nvvm/bin"),
+            ("PATH", "/usr/bin"),
+            ("NESTED", "$PATH$PATH"),
+        ]);
+        let expand = |line: &str| expand_env_vars(line, &values).unwrap();
+        assert_eq!(
+            expand("\"$CICC_PATH/cicc\" -x"),
+            "\"/cuda/nvvm/bin/cicc\" -x"
+        );
+        assert_eq!(expand("-I$PATH"), "-I/usr/bin");
+        // Names are taken whole, and unknown ones are left alone.
+        assert_eq!(expand("$PATHS $HOME $ $"), "$PATHS $HOME $ $");
+        // What a value puts in isn't expanded again.
+        assert_eq!(expand("-DX=$NESTED"), "-DX=$PATH$PATH");
+
+        let long = "x".repeat(MAX_EXPANDED_LINE_LEN / 4 + 1);
+        let values = HashMap::from([("LONG", long.as_str())]);
+        assert!(expand_env_vars("$LONG $LONG $LONG", &values).is_ok());
+        assert!(expand_env_vars("$LONG $LONG $LONG $LONG", &values).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_expand_env_vars() {
+        let values = HashMap::from([("CICC_PATH", "C:/cuda/nvvm/bin"), ("NESTED", "%CICC_PATH%")]);
+        let expand = |line: &str| expand_env_vars(line, &values).unwrap();
+        assert_eq!(expand("%CICC_PATH%/cicc -x"), "C:/cuda/nvvm/bin/cicc -x");
+        assert_eq!(expand("100% %HOME% %"), "100% %HOME% %");
+        assert_eq!(expand("-DX=%NESTED%"), "-DX=%CICC_PATH%");
+    }
     use crate::compiler::gcc;
     use crate::compiler::*;
     use crate::mock_command::*;
