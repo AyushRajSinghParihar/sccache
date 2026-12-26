@@ -349,6 +349,7 @@ where
     let mut module_output_path = None;
     let mut module_only_flag = false;
     let mut input_arg = None;
+    let mut objc_flag = false;
     let mut double_dash_input = false;
     let mut dep_target = None;
     let mut dep_flag = OsString::from("-MT");
@@ -512,6 +513,11 @@ where
             | Some(UnhashedFlag)
             | Some(Unhashed(_)) => {}
             Some(Language(lang)) => {
+                // `-x` only applies to the inputs after it, but the language
+                // is passed before all of them.
+                if input_arg.is_some() {
+                    cannot_cache!("-x after the input");
+                }
                 language = match lang.to_string_lossy().as_ref() {
                     // From https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
                     // and https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Driver/Types.def
@@ -559,7 +565,11 @@ where
                     }
                     input_arg = Some(val.clone());
                 }
-                Argument::UnknownFlag(_) => {}
+                Argument::UnknownFlag(ref flag) => {
+                    if kind == CCompilerKind::Clang && (flag == "-ObjC" || flag == "-ObjC++") {
+                        objc_flag = true;
+                    }
+                }
                 _ => unreachable!(),
             },
         }
@@ -756,13 +766,14 @@ where
         (_, true) => cannot_cache!("-fthinlto-index with a non-IR input"),
     };
     let language = match language {
-        None => {
-            let mut lang = Language::from_file_name(Path::new(&input));
-            if let (Some(Language::C), true) = (lang, plusplus) {
-                lang = Some(Language::Cxx);
-            }
-            lang
-        }
+        // clang ignores -ObjC and -ObjC++ once a language is given, and the
+        // language from the extension is always given.
+        None if objc_flag => cannot_cache!("-ObjC without -x"),
+        None => match (Language::from_file_name(Path::new(&input)), plusplus) {
+            (Some(Language::C), true) => Some(Language::Cxx),
+            (Some(Language::CPreprocessed), true) => Some(Language::CxxPreprocessed),
+            (lang, _) => lang,
+        },
         l => l,
     };
     let language = match language {
@@ -3695,6 +3706,58 @@ mod test {
         // Assembler that goes through the preprocessor keeps the flag.
         let args = compile_args(stringvec!["-c", "foo.S", "-o", "foo.o"]);
         assert!(args.contains(&color));
+    }
+
+    #[test]
+    fn test_parse_arguments_language_after_input() {
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-x", "c++"];
+        assert_eq!(
+            CompilerArguments::CannotCache("-x after the input", None),
+            parse_arguments_(args, false)
+        );
+        let args = stringvec!["-x", "c++", "-c", "foo.c", "-o", "foo.o"];
+        match parse_arguments_(args, false) {
+            CompilerArguments::Ok(ParsedArguments { language, .. }) => {
+                assert_eq!(Language::Cxx, language)
+            }
+            o => panic!("Got unexpected parse result: {o:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_plusplus_preprocessed() {
+        for (plusplus, expected) in [
+            (false, Language::CPreprocessed),
+            (true, Language::CxxPreprocessed),
+        ] {
+            let args = stringvec!["-c", "foo.i", "-o", "foo.o"];
+            match parse_arguments_(args, plusplus) {
+                CompilerArguments::Ok(ParsedArguments { language, .. }) => {
+                    assert_eq!(expected, language)
+                }
+                o => panic!("Got unexpected parse result: {o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_objc_flag() {
+        for flag in ["-ObjC", "-ObjC++"] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag];
+            assert_eq!(
+                CompilerArguments::CannotCache("-ObjC without -x", None),
+                parse_arguments_clang(args, false),
+                "{flag}"
+            );
+            // An explicit -x wins over it, for clang as for sccache.
+            let args = stringvec!["-x", "c", "-c", "foo.c", "-o", "foo.o", flag];
+            match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(ParsedArguments { language, .. }) => {
+                    assert_eq!(Language::C, language)
+                }
+                o => panic!("Got unexpected parse result: {o:?} for {flag}"),
+            }
+        }
     }
 
     #[test]

@@ -517,10 +517,10 @@ mod test {
     #[test]
     fn test_parse_arguments_cuda_flags() {
         let a = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "cuda",
+            "-c",
+            "foo.cpp",
             "--cuda-gpu-arch=sm_50",
             "-o",
             "foo.o"
@@ -541,10 +541,10 @@ mod test {
         assert_eq!(ovec!["--cuda-gpu-arch=sm_50"], a.common_args);
 
         let b = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "cu",
+            "-c",
+            "foo.cpp",
             "--cuda-gpu-arch=sm_50",
             "--no-cuda-include-ptx=sm_50",
             "-o",
@@ -591,10 +591,10 @@ mod test {
     #[test]
     fn test_parse_arguments_hip_flags() {
         let a = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "-c",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o"
@@ -615,10 +615,10 @@ mod test {
         assert_eq!(ovec!["--offload-arch=gfx900"], a.common_args);
 
         let b = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "-c",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o"
@@ -642,10 +642,10 @@ mod test {
     #[test]
     fn test_parse_arguments_hip_paths() {
         let a = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "-c",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o",
@@ -670,10 +670,10 @@ mod test {
         );
 
         let b = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "-c",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-o",
             "foo.o",
@@ -704,10 +704,10 @@ mod test {
     #[test]
     fn test_parse_arguments_hip_unhash_parallel_jobs() {
         let a = parses!(
-            "-c",
-            "foo.cpp",
             "-x",
             "hip",
+            "-c",
+            "foo.cpp",
             "--offload-arch=gfx900",
             "-parallel-jobs=5",
             "-o",
@@ -1769,13 +1769,13 @@ mod test {
     #[test]
     fn test_parse_arguments_precompile_reduced_bmi() {
         let a = parses!(
+            "-x",
+            "c++-module",
             "-c",
             "module.cppm",
             "-o",
             "module.pcm",
-            "--precompile-reduced-bmi",
-            "-x",
-            "c++-module"
+            "--precompile-reduced-bmi"
         );
         assert_eq!(Some("module.cppm"), a.input.to_str());
         assert_eq!(Language::CxxModule, a.language);
@@ -1786,13 +1786,13 @@ mod test {
     fn test_parse_arguments_cxx20_module_precompile() {
         // Test --precompile flag for creating module interface units
         let a = parses!(
+            "-x",
+            "c++-module",
             "-c",
             "module.cppm",
             "-o",
             "module.pcm",
-            "--precompile",
-            "-x",
-            "c++-module"
+            "--precompile"
         );
         assert_eq!(Some("module.cppm"), a.input.to_str());
         assert_eq!(Language::CxxModule, a.language);
