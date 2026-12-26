@@ -472,17 +472,32 @@ pub async fn hash_all_archives(
             let archive_mmap =
                 unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
 
-            if let Ok(fat) = MachOFatFile32::parse(&*archive_mmap) {
+            // A malformed archive can list the same bytes over and over, through
+            // its slices or its members. Hash no more through them than the
+            // file holds, which a well-formed archive never needs, or else
+            // hash the whole file.
+            let mut budget = archive_mmap.len() as u64;
+            let within_budget = if let Ok(fat) = MachOFatFile32::parse(&*archive_mmap) {
+                let mut within = true;
                 for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
+                    within = within
+                        && hash_regular_archive(&mut m, arch.data(&*archive_mmap)?, &mut budget)?;
                 }
+                within
             } else if let Ok(fat) = MachOFatFile64::parse(&*archive_mmap) {
+                let mut within = true;
                 for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
+                    within = within
+                        && hash_regular_archive(&mut m, arch.data(&*archive_mmap)?, &mut budget)?;
                 }
+                within
             } else {
                 // Not a FatHeader at all, regular archive.
-                hash_regular_archive(&mut m, &archive_mmap)?;
+                hash_regular_archive(&mut m, &archive_mmap, &mut budget)?
+            };
+            if !within_budget {
+                m = Digest::new();
+                m.update(&archive_mmap);
             }
 
             Ok(m.finish())
@@ -538,14 +553,24 @@ fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
     section.data().ok().filter(|bytes| !bytes.is_empty())
 }
 
-fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
+/// Hash the members of the archive in `data`, charging what they take to
+/// `budget`, each at least the size of a member header. Returns false, having
+/// stopped, when the budget runs out.
+fn hash_regular_archive(m: &mut Digest, data: &[u8], budget: &mut u64) -> Result<bool> {
+    const MEMBER_HEADER_SIZE: usize = 60;
     let archive = ArchiveFile::parse(data)?;
     for entry in archive.members() {
         let entry = entry?;
+        let member = entry.data(data)?;
+        let cost = (entry.name().len() + member.len()).max(MEMBER_HEADER_SIZE) as u64;
+        match budget.checked_sub(cost) {
+            Some(left) => *budget = left,
+            None => return Ok(false),
+        }
         m.update(entry.name());
-        m.update(entry.data(data)?);
+        m.update(member);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Format `duration` as seconds with a fractional component.
@@ -1923,6 +1948,41 @@ mod tests {
             .unwrap();
         assert_eq!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_bounds_repeated_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = coff_archive(&[("foo.obj/", &[7; 1000])]);
+        // A fat header listing the same slice over and over.
+        let slices = 1000u32;
+        let offset = 8 + 20 * slices;
+        let mut fat = Vec::new();
+        fat.extend(0xcafe_babe_u32.to_be_bytes());
+        fat.extend(slices.to_be_bytes());
+        for _ in 0..slices {
+            for field in [7, 3, offset, archive.len() as u32, 0] {
+                fat.extend(u32::to_be_bytes(field));
+            }
+        }
+        fat.extend(&archive);
+        let fat_path = dir.path().join("fat.a");
+        std::fs::write(&fat_path, &fat).unwrap();
+        let plain_path = dir.path().join("plain.a");
+        std::fs::write(&plain_path, &archive).unwrap();
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&[fat_path, plain_path], runtime.handle()))
+            .unwrap();
+        let mut whole_file = Digest::new();
+        whole_file.update(&fat);
+        assert_eq!(hashes[0], whole_file.finish());
+        // A well-formed archive is still hashed by its members.
+        let mut members = Digest::new();
+        members.update(b"foo.obj");
+        members.update(&[7; 1000]);
+        assert_eq!(hashes[1], members.finish());
     }
 
     #[test]
