@@ -600,10 +600,11 @@ where
                 &mut common_args
             }
             Some(PreprocessorArgument(_)) => {
-                too_hard_for_preprocessor_cache_mode = match arg.flag_str() {
-                    Some(s) if s == "-Xpreprocessor" || s == "-Wp" => Some(arg.to_os_string()),
-                    _ => None,
-                };
+                if let Some(s) = arg.flag_str()
+                    && (s == "-Xpreprocessor" || s == "-Wp")
+                {
+                    too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
+                }
                 &mut preprocessor_args
             }
             Some(PreprocessorArgumentFlag) | Some(PreprocessorArgumentPath(_)) => {
@@ -705,6 +706,11 @@ where
                 &mut dependency_args
             }
         };
+        // -emit-pch also reaches the preprocessor run, which then prints the
+        // binary PCH: the headers found in that output can't be trusted.
+        if arg.flag_str() == Some("-emit-pch") {
+            too_hard_for_preprocessor_cache_mode = Some("-emit-pch".into());
+        }
         follows_plugin_arg = match arg.flag_str() {
             Some(s) => s == "-plugin-arg",
             _ => false,
@@ -3817,6 +3823,17 @@ mod test {
         );
 
         let args = stringvec!["-c", "foo.c", "-o", "foo.o", r#"-Wp,-DFOO="something""#];
+        let parsed_args = match parse_arguments_(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert_eq!(
+            parsed_args.too_hard_for_preprocessor_cache_mode,
+            Some("-Wp".into())
+        );
+
+        // A later preprocessor argument doesn't make it cacheable again.
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-Wp,-DFOO", "-DBAR"];
         let parsed_args = match parse_arguments_(args, false) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {:?}", o),

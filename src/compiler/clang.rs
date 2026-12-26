@@ -229,7 +229,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-MT", OsString, CanBeSeparated, DepTarget),
     flag!("-Wno-unknown-cuda-version", PassThroughFlag),
     flag!("-Wno-unused-parameter", PassThroughFlag),
-    take_arg!("-Xclang", OsString, Separated, XClang),
+    take_arg!("-Xclang", OsString, CanBeSeparated(b'='), XClang),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
     take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
@@ -512,6 +512,24 @@ mod test {
         );
         assert!(a.preprocessor_args.is_empty());
         assert!(a.common_args.is_empty());
+    }
+
+    #[test]
+    fn test_parse_arguments_emit_pch() {
+        for xclang in [&["-Xclang", "-emit-pch"][..], &["-Xclang=-emit-pch"]] {
+            let mut args = stringvec!["-x", "c++-header", "-c", "pch.hpp", "-o", "pch.hpp.pch"];
+            args.extend(xclang.iter().map(|s| s.to_string()));
+            let a = match parse_arguments_(args) {
+                CompilerArguments::Ok(a) => a,
+                o => panic!("Got unexpected parse result: {o:?}"),
+            };
+            assert_eq!(
+                a.too_hard_for_preprocessor_cache_mode,
+                Some("-emit-pch".into()),
+                "{xclang:?}"
+            );
+            assert_eq!(a.common_args, ovec!["-Xclang", "-emit-pch"]);
+        }
     }
 
     #[test]
