@@ -871,6 +871,10 @@ pub fn parse_arguments(
         args.push(a);
     }
 
+    // How to pass -MT for a -MD or -MMD that came without a target, and whether
+    // one came with a target.
+    let mut dep_target_append: Option<fn(OsString, &mut Vec<OsString>)> = None;
+    let mut has_dep_target = false;
     for (args, append_fn, is_xclang) in [
         (
             &xclangs,
@@ -954,7 +958,18 @@ pub fn parse_arguments(
                 Some(PreprocessorArgumentFlag)
                 | Some(PreprocessorArgument(_))
                 | Some(PreprocessorArgumentPath(_)) => &mut preprocessor_args,
-                Some(DepArgumentPath(_)) | Some(DepTarget(_)) | Some(NeedDepTarget) => {
+                Some(DepTarget(_)) => {
+                    has_dep_target = true;
+                    &mut dependency_args
+                }
+                Some(DepArgumentPath(_)) | Some(NeedDepTarget) => {
+                    if let Some(NeedDepTarget) = arg.get_data() {
+                        dep_target_append.get_or_insert(append_fn);
+                    }
+                    // The preprocessor writes the dependency file, and a
+                    // preprocessor cache hit skips it.
+                    too_hard_for_preprocessor_cache_mode =
+                        Some(arg.flag_str().unwrap_or("-MD").into());
                     &mut dependency_args
                 }
             };
@@ -1050,6 +1065,14 @@ pub fn parse_arguments(
                 );
             }
         }
+    }
+    // Without a target, the rule would name the object the preprocessor run
+    // (which has no -Fo) would write, not this one.
+    if let (Some(append), false, Some(obj)) =
+        (dep_target_append, has_dep_target, outputs.get("obj"))
+    {
+        append("-MT".into(), &mut dependency_args);
+        append(obj.path.clone().into_os_string(), &mut dependency_args);
     }
     if let Some(path) = module_output {
         outputs.insert(
@@ -2375,6 +2398,61 @@ mod test {
                 _
             )
         ));
+    }
+
+    #[test]
+    fn test_parse_arguments_clang_dep_file_gets_the_object_as_target() {
+        let parsed = |args: Vec<OsString>| match parse_arguments(args) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let args = parsed(ovec![
+            "-c",
+            "src/auth.c",
+            "/Foout/auth.obj",
+            "/clang:-MD",
+            "/clang:-MFout/auth.d"
+        ]);
+        assert_eq!(
+            args.dependency_args,
+            ovec![
+                "-clang:-MD",
+                "-clang:-MF",
+                "-clang:out/auth.d",
+                "-clang:-MT",
+                "-clang:out/auth.obj"
+            ]
+        );
+        assert!(args.too_hard_for_preprocessor_cache_mode.is_some());
+
+        let args = parsed(ovec![
+            "-c",
+            "auth.c",
+            "/Foauth.obj",
+            "-Xclang",
+            "-MMD",
+            "-Xclang",
+            "-MT",
+            "-Xclang",
+            "x.o"
+        ]);
+        assert_eq!(
+            args.dependency_args,
+            ovec!["-Xclang", "-MMD", "-Xclang", "-MT", "-Xclang", "x.o"],
+            "an explicit target is kept"
+        );
+        assert!(args.too_hard_for_preprocessor_cache_mode.is_some());
+
+        let args = parsed(ovec![
+            "-c",
+            "auth.c",
+            "/Foauth.obj",
+            "-Xclang",
+            "-dependency-file",
+            "-Xclang",
+            "auth.d"
+        ]);
+        assert!(args.too_hard_for_preprocessor_cache_mode.is_some());
     }
 
     #[test]
