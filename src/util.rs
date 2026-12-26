@@ -503,7 +503,9 @@ pub async fn hash_all_archives(
 }
 
 /// Calculate the digest of each `--extern` input in `files`. A dylib, which is how a proc-macro
-/// is built, is hashed by its `.rustc` metadata alone, since on macOS the rest embeds its path.
+/// is built, is hashed by its `.rustc` metadata and the sections rustc runs (code and data),
+/// leaving out what embeds its path on macOS (load commands, symbols, debug info) and notes
+/// such as the build ID.
 pub async fn hash_all_externs(
     files: &[PathBuf],
     pool: &tokio::runtime::Handle,
@@ -518,7 +520,9 @@ pub async fn hash_all_externs(
         pool.spawn_blocking(move || -> Result<String> {
             let data = fs::read(&library)?;
             let mut m = Digest::new();
-            m.update(rustc_metadata_section(&data).unwrap_or(&data));
+            if !hash_proc_macro_sections(&mut m, &data) {
+                m.update(&data);
+            }
             Ok(m.finish())
         })
         .await?
@@ -532,10 +536,50 @@ pub async fn hash_all_externs(
     Ok(hashes)
 }
 
-fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
-    let file = object::File::parse(data).ok()?;
-    let section = file.section_by_name(".rustc")?;
-    section.data().ok().filter(|bytes| !bytes.is_empty())
+/// Hash the `.rustc` section of a dylib and the sections that hold its code
+/// and data. `false`, with nothing hashed, if it has no `.rustc` metadata.
+fn hash_proc_macro_sections(m: &mut Digest, data: &[u8]) -> bool {
+    use object::SectionKind;
+    let Ok(file) = object::File::parse(data) else {
+        return false;
+    };
+    let section_data = |section: &object::Section<'_, '_>| -> Option<Vec<u8>> {
+        let bytes = section.uncompressed_data().ok()?;
+        (!bytes.is_empty()).then(|| bytes.into_owned())
+    };
+    let Some(metadata) = file
+        .section_by_name(".rustc")
+        .and_then(|s| section_data(&s))
+    else {
+        return false;
+    };
+    let mut sections = vec![];
+    for section in file.sections() {
+        let run = matches!(
+            section.kind(),
+            SectionKind::Text
+                | SectionKind::Data
+                | SectionKind::ReadOnlyData
+                | SectionKind::ReadOnlyDataWithRel
+                | SectionKind::ReadOnlyString
+                | SectionKind::Tls
+        );
+        if !run || section.name_bytes().ok() == Some(b".rustc".as_slice()) {
+            continue;
+        }
+        let (Ok(name), Some(bytes)) = (section.name_bytes(), section_data(&section)) else {
+            continue;
+        };
+        sections.push((name.to_vec(), bytes));
+    }
+    m.update(&metadata);
+    for (name, bytes) in sections {
+        m.update(&(name.len() as u64).to_le_bytes());
+        m.update(&name);
+        m.update(&(bytes.len() as u64).to_le_bytes());
+        m.update(&bytes);
+    }
+    true
 }
 
 fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
@@ -1837,11 +1881,19 @@ mod tests {
     use std::path::Path;
 
     fn object_with(metadata: &[u8], code: &[u8]) -> Vec<u8> {
+        object_with_debug(metadata, code, b"")
+    }
+
+    fn object_with_debug(metadata: &[u8], code: &[u8], debug: &[u8]) -> Vec<u8> {
         let mut obj = WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
         let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
         obj.append_section_data(text, code, 1);
         let rustc = obj.add_section(Vec::new(), b".rustc".to_vec(), SectionKind::Data);
         obj.append_section_data(rustc, metadata, 1);
+        if !debug.is_empty() {
+            let info = obj.add_section(Vec::new(), b".debug_str".to_vec(), SectionKind::Debug);
+            obj.append_section_data(info, debug, 1);
+        }
         obj.write().unwrap()
     }
 
@@ -1857,7 +1909,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_all_externs_hashes_a_dylib_by_its_metadata() {
+    fn test_hash_all_externs_hashes_a_dylib_by_its_metadata_and_code() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, bytes: Vec<u8>| {
             let path = dir.path().join(format!("{name}.{DLL_EXTENSION}"));
@@ -1866,16 +1918,23 @@ mod tests {
         };
         let files = [
             write("a", object_with(b"meta", b"code")),
+            // The proc macro runs this code: a native library it links
+            // changed, say, and the metadata did not.
             write("b", object_with(b"meta", b"other code, longer")),
             write("c", object_with(b"changed", b"code")),
+            // Debug info names the paths it was built at.
+            write("d", object_with_debug(b"meta", b"code", b"/tmp/target-a/")),
+            write("e", object_with_debug(b"meta", b"code", b"/tmp/target-b/")),
         ];
 
         let runtime = single_threaded_runtime();
         let hashes = runtime
             .block_on(hash_all_externs(&files, runtime.handle()))
             .unwrap();
-        assert_eq!(hashes[0], hashes[1]);
+        assert_ne!(hashes[0], hashes[1]);
         assert_ne!(hashes[0], hashes[2]);
+        assert_eq!(hashes[0], hashes[3]);
+        assert_eq!(hashes[3], hashes[4]);
     }
 
     fn coff_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
