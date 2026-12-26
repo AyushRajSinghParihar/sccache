@@ -57,6 +57,7 @@ impl DiskCache {
             lru: Arc::new(Mutex::new(LazyDiskCache::Uninit {
                 root: root.as_ref().to_os_string(),
                 max_size,
+                read_only: rw_mode == CacheMode::ReadOnly,
             })),
             pool: pool.clone(),
             preprocessor_cache_mode_config,
@@ -65,6 +66,7 @@ impl DiskCache {
                     .join("preprocessor")
                     .into_os_string(),
                 max_size,
+                read_only: rw_mode == CacheMode::ReadOnly,
             })),
             rw_mode,
             basedirs,
@@ -456,6 +458,52 @@ mod tests {
             .unwrap();
         assert!(found.is_some());
         f.assert_untouched();
+    }
+
+    #[test]
+    fn test_read_only_cache_removes_nothing() {
+        let f = read_only_fixture(Stored::CompileEntry);
+        let root = f.dir.path();
+        let entry_size = std::fs::metadata(&f.entry).unwrap().len();
+        // What a read-write cache of this size would clean up: an older entry
+        // past the size limit, a file too large for the cache, a leftover
+        // temporary file and the CACHEDIR.TAG it writes.
+        let older = root.join("a").join("b").join("ab_older");
+        let too_large = root.join("c").join("d").join("cd_too_large");
+        let temp = root.join(".sccachetmp_leftover");
+        for (path, size) in [
+            (&older, entry_size),
+            (&too_large, 3 * entry_size),
+            (&temp, 1),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; size as usize]).unwrap();
+            let oldest = filetime::FileTime::from_unix_time(900_000_000, 0);
+            filetime::set_file_times(path, oldest, oldest).unwrap();
+        }
+        std::fs::remove_file(root.join("CACHEDIR.TAG")).unwrap();
+
+        let reader = DiskCache::new(
+            root,
+            entry_size + entry_size / 2,
+            f.runtime.handle(),
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadOnly,
+            vec![],
+        );
+        let hit = f.runtime.block_on(reader.get(KEY)).unwrap();
+        assert!(matches!(hit, Cache::Hit(_)));
+        let found = f
+            .runtime
+            .block_on(reader.get_preprocessor_cache_entry(KEY))
+            .unwrap();
+        assert!(found.is_none());
+
+        for path in [&f.entry, &older, &too_large, &temp] {
+            assert!(path.exists(), "{} was removed", path.display());
+        }
+        assert!(!root.join("CACHEDIR.TAG").exists());
+        assert!(!root.join("preprocessor").exists());
     }
 
     #[test]

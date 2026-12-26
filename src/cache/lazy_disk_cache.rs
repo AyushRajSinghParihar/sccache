@@ -16,15 +16,28 @@ use std::ffi::OsString;
 use std::path::Path;
 
 pub enum LazyDiskCache {
-    Uninit { root: OsString, max_size: u64 },
+    Uninit {
+        root: OsString,
+        max_size: u64,
+        read_only: bool,
+    },
     Init(LruDiskCache),
 }
 
 impl LazyDiskCache {
     pub fn get_or_init(&mut self) -> Result<&mut LruDiskCache> {
         match self {
-            LazyDiskCache::Uninit { root, max_size } => {
-                *self = LazyDiskCache::Init(LruDiskCache::new(&root, *max_size)?);
+            LazyDiskCache::Uninit {
+                root,
+                max_size,
+                read_only,
+            } => {
+                let cache = if *read_only {
+                    LruDiskCache::open_read_only(&root, *max_size)
+                } else {
+                    LruDiskCache::new(&root, *max_size)?
+                };
+                *self = LazyDiskCache::Init(cache);
                 self.get_or_init()
             }
             LazyDiskCache::Init(d) => Ok(d),

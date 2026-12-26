@@ -221,6 +221,34 @@ impl LruDiskCache {
         .init()
     }
 
+    /// Like `new`, but for a cache that is only read from: index the files
+    /// already in `path` without creating, tagging or removing anything there.
+    pub fn open_read_only<T>(path: T, size: u64) -> Self
+    where
+        PathBuf: From<T>,
+    {
+        let mut cache = LruDiskCache {
+            lru: LruCache::with_meter(size, FileSize),
+            root: PathBuf::from(path),
+            pending: vec![],
+            pending_size: 0,
+        };
+        for (file, size) in get_all_files(&cache.root) {
+            let name = file.file_name().expect("Bad path?");
+            if name.starts_with(TEMPFILE_PREFIX)
+                || name == CACHEDIR_TAG_FILE_NAME
+                || !cache.can_store(size)
+            {
+                continue;
+            }
+            let rel_path = file.strip_prefix(&cache.root).expect("Bad path?");
+            // Past the size limit, this drops the oldest entries from the
+            // index only.
+            cache.lru.insert(rel_path.as_os_str().to_owned(), size);
+        }
+        cache
+    }
+
     /// Return the current size of all the files in the cache.
     pub fn size(&self) -> u64 {
         self.lru.size() + self.pending_size
