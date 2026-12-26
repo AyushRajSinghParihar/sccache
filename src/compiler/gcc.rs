@@ -430,6 +430,13 @@ where
                 if passes_file {
                     cannot_cache!("@");
                 }
+                // Other driver modes, cl above all, take arguments these
+                // tables would misread.
+                if let Some(mode) = flag.strip_prefix(b"--driver-mode=")
+                    && !matches!(mode, b"gcc" | b"g++")
+                {
+                    cannot_cache!("--driver-mode");
+                }
             }
             Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
             | Argument::Raw(_)
@@ -2171,6 +2178,31 @@ mod test {
                 o => {
                     panic!("Got unexpected parse result: {:?} for flag: {:?}", o, flag);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_driver_mode() {
+        for mode in [
+            "--driver-mode=cl",
+            "--driver-mode=cpp",
+            "--driver-mode=flang",
+        ] {
+            let args = stringvec!["-c", "auth.c", "-o", "auth.obj", mode, "-MT", "-guard:cf"];
+            assert_eq!(
+                CompilerArguments::CannotCache("--driver-mode", None),
+                parse_arguments_clang(args, false),
+                "{mode}"
+            );
+        }
+        for mode in ["--driver-mode=gcc", "--driver-mode=g++"] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", mode];
+            match parse_arguments_clang(args, false) {
+                CompilerArguments::Ok(ParsedArguments { common_args, .. }) => {
+                    assert_eq!(common_args, ovec![mode]);
+                }
+                o => panic!("Got unexpected parse result: {o:?} for {mode}"),
             }
         }
     }
