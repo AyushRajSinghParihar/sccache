@@ -500,3 +500,66 @@ fn test_cli_rmeta_notification_delivery_after_daemon_disconnect() {
         "stderr written in total"
     );
 }
+
+/// Fails its first `accept`, as when the server is out of file descriptors.
+struct FailFirstAccept {
+    listener: tokio::net::TcpListener,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl crate::net::Acceptor for FailFirstAccept {
+    type Socket = tokio::net::TcpStream;
+
+    fn accept(&self) -> impl Future<Output = std::io::Result<Self::Socket>> + Send {
+        let fail = !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if fail {
+                return Err(std::io::Error::other("Too many open files"));
+            }
+            crate::net::Acceptor::accept(&self.listener).await
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Option<crate::net::SocketAddr>> {
+        crate::net::Acceptor::local_addr(&self.listener)
+    }
+}
+
+#[test]
+fn test_server_keeps_accepting_after_accept_error() {
+    let f = TestFixture::new();
+    let cache_dir = f.tempdir.path().to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    let child = thread::spawn(move || {
+        let runtime = Runtime::new().unwrap();
+        let storage = Arc::new(DiskCache::new(
+            &cache_dir,
+            u64::MAX,
+            runtime.handle(),
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            vec![],
+        ));
+        let listener = FailFirstAccept {
+            listener: runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap(),
+            failed: Default::default(),
+        };
+        let srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = SccacheServer::with_listener(
+            listener,
+            runtime,
+            Client::new(),
+            DistClientContainer::new_disabled(),
+            storage,
+            CacheMode::ReadWrite,
+        );
+        tx.send(srv.local_addr().unwrap().unwrap()).unwrap();
+        srv.run(futures::future::pending::<()>()).unwrap();
+    });
+    let addr = rx.recv().unwrap();
+
+    let conn = connect_to_server(&addr).unwrap();
+    request_shutdown(conn).unwrap();
+    child.join().unwrap();
+}

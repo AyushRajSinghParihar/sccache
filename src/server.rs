@@ -693,6 +693,9 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
     }
 }
 
+/// How long the server waits before accepting again after `accept` failed.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     pub fn with_listener(
         listener: A,
@@ -774,7 +777,28 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // connections in separate tasks.
         let server = async move {
             loop {
-                let socket = listener.accept().await?;
+                let socket = match listener.accept().await {
+                    Ok(socket) => socket,
+                    // The peer went away before we got to it.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    // Most likely out of file descriptors (EMFILE/ENFILE).
+                    // Exiting here would fail every compile in flight, so wait
+                    // for some to finish and close their descriptors instead.
+                    Err(e) => {
+                        warn!("failed to accept a connection: {e}");
+                        sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 trace!("incoming connection");
                 let conn = service.clone().bind(socket).map_err(|res| {
                     error!("Failed to bind socket: {}", res);
@@ -819,11 +843,11 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
 
         runtime.block_on(async {
             futures::select! {
-                server = server.fuse() => server,
-                _res = shutdown.fuse() => Ok(()),
-                _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
+                () = server.fuse() => {},
+                _res = shutdown.fuse() => {},
+                _res = shutdown_idle.fuse() => {},
             }
-        })?;
+        });
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         info!(
