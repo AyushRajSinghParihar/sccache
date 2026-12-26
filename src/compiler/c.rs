@@ -519,6 +519,8 @@ where
                 assembler_digest.as_deref(),
                 &env_vars,
                 &absolute_input_path,
+                &self.parsed_args.input,
+                &cwd,
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,

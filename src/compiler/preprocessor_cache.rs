@@ -55,7 +55,7 @@ fn is_valid_result_digest(digest: &str) -> bool {
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -458,6 +458,8 @@ pub fn preprocessor_cache_entry_hash_key(
     assembler_digest: Option<&str>,
     env_vars: &[(OsString, OsString)],
     input_file: &Path,
+    input_as_written: &Path,
+    cwd: &Path,
     plusplus: bool,
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
@@ -513,6 +515,17 @@ pub fn preprocessor_cache_entry_hash_key(
     // Strip basedirs from the input file path if configured
     let buf_to_hash = strip_basedirs(&buf, basedirs);
     m.update(&buf_to_hash);
+    // The input as written ends up in the object (`__FILE__`, debug info,
+    // replayed warnings), and relative include directories are resolved from
+    // the working directory.
+    buf.clear();
+    encode_path(&mut buf, input_as_written)?;
+    m.update(&strip_basedirs(&buf, basedirs));
+    if config.hash_working_directory {
+        // With a trailing separator, like the basedirs, so that a working
+        // directory that is one of them is stripped too.
+        m.update(&strip_basedirs(&encode_dir(cwd)?, basedirs));
+    }
     let (digest, finder) = file_digest(input_file, None)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
     if !config.ignore_time_macros && finder.found_time() {
@@ -1417,6 +1430,10 @@ mod test {
         multiarch: bool,
         basedirs: &'a [Vec<u8>],
         git_root: bool,
+        /// The input as written, if not as given to `of`.
+        written: Option<&'a str>,
+        cwd: Option<&'a str>,
+        no_hash_working_directory: bool,
     }
 
     impl EntryKey<'_> {
@@ -1430,9 +1447,14 @@ mod test {
                 None,
                 self.env_vars,
                 input,
+                self.written.map_or(input, Path::new),
+                Path::new(self.cwd.unwrap_or("/build")),
                 false,
                 self.multiarch,
-                PreprocessorCacheModeConfig::activated(),
+                PreprocessorCacheModeConfig {
+                    hash_working_directory: !self.no_hash_working_directory,
+                    ..PreprocessorCacheModeConfig::activated()
+                },
                 self.basedirs,
                 self.git_root,
             )
@@ -1531,6 +1553,8 @@ mod test {
                 None,
                 &[],
                 path,
+                path,
+                Path::new("/build"),
                 false,
                 false,
                 config,
@@ -1612,6 +1636,47 @@ mod test {
             key(&file2_path, &[]),
             "Hashes should be different without basedirs for files in different directories"
         );
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_input_as_written_and_cwd() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("where.c");
+        std::fs::write(&file, b"const char *f = __FILE__;").unwrap();
+        let absolute = file.to_str().unwrap();
+        let key = |written: &str, cwd: &str, hash_working_directory: bool| {
+            EntryKey {
+                written: Some(written),
+                cwd: Some(cwd),
+                no_hash_working_directory: !hash_working_directory,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+
+        // `gcc -c /dir/where.c` and `gcc -c where.c` from /dir.
+        assert_ne!(key(absolute, "/a", true), key("where.c", "/a", true));
+        // The same command from two directories.
+        assert_ne!(key("where.c", "/a", true), key("where.c", "/b", true));
+        assert_eq!(key("where.c", "/a", false), key("where.c", "/b", false));
+        assert_eq!(key("where.c", "/a", true), key("where.c", "/a", true));
+
+        // Working directories that are basedirs are stripped, like the rest.
+        let basedirs = [b"/tree a/".to_vec(), b"/treeb/".to_vec()];
+        let key = |cwd: &str| {
+            EntryKey {
+                written: Some("where.c"),
+                cwd: Some(cwd),
+                basedirs: &basedirs,
+                ..Default::default()
+            }
+            .of(&file)
+        };
+        assert_eq!(key("/tree a"), key("/treeb"));
+        assert_eq!(key("/tree a/sub"), key("/treeb/sub"));
+        assert_ne!(key("/tree a/sub"), key("/treeb"));
     }
 
     #[test]
