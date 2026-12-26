@@ -562,15 +562,10 @@ where
 
                 if let Some(key) = hit {
                     debug!("[{out_pretty}]: Preprocessor cache hit: {preprocessor_key}");
-                    // A compiler binary may be a symlink to another and
-                    // so has the same digest, but that means
-                    // the toolchain will not contain the correct path
-                    // to invoke the compiler! Add the compiler
-                    // executable path to try and prevent this
-                    let weak_toolchain_key = format!(
-                        "{}-{}",
-                        self.executable.to_string_lossy(),
-                        self.executable_digest
+                    let weak_toolchain_key = weak_toolchain_key(
+                        &self.executable,
+                        &self.executable_digest,
+                        assembler_digest.as_deref(),
                     );
                     return Ok(HashResult {
                         key,
@@ -747,13 +742,10 @@ where
             }
         }
 
-        // A compiler binary may be a symlink to another and so has the same digest, but that means
-        // the toolchain will not contain the correct path to invoke the compiler! Add the compiler
-        // executable path to try and prevent this
-        let weak_toolchain_key = format!(
-            "{}-{}",
-            self.executable.to_string_lossy(),
-            self.executable_digest
+        let weak_toolchain_key = weak_toolchain_key(
+            &self.executable,
+            &self.executable_digest,
+            assembler_digest.as_deref(),
         );
         Ok(HashResult {
             key,
@@ -1082,6 +1074,26 @@ fn process_preprocessor_line(
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
     Ok(ControlFlow::Continue((start, hash_start)))
+}
+
+/// The key the dist client remembers a packaged toolchain under.
+///
+/// A compiler binary may be a symlink to another and so has the same digest,
+/// but then the toolchain would not contain the right path to invoke it, so
+/// the path is in the key. The toolchain also packages the assembler, whose
+/// objects are cached under a key with its digest: a new assembler needs a new
+/// toolchain.
+fn weak_toolchain_key(
+    executable: &Path,
+    executable_digest: &str,
+    assembler_digest: Option<&str>,
+) -> String {
+    let mut key = format!("{}-{}", executable.to_string_lossy(), executable_digest);
+    if let Some(assembler_digest) = assembler_digest {
+        key.push_str("-as-");
+        key.push_str(assembler_digest);
+    }
+    key
 }
 
 /// Undo the escaping that GCC and Clang apply to the file name in a line
@@ -2414,6 +2426,21 @@ int value;
             fs_impl,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_weak_toolchain_key() {
+        let gcc = Path::new("/usr/bin/gcc");
+        assert_eq!(weak_toolchain_key(gcc, "abcd", None), "/usr/bin/gcc-abcd");
+        assert_ne!(
+            weak_toolchain_key(gcc, "abcd", Some("as1")),
+            weak_toolchain_key(gcc, "abcd", Some("as2")),
+            "an upgraded assembler gets a new toolchain"
+        );
+        assert_ne!(
+            weak_toolchain_key(gcc, "abcd", Some("as1")),
+            weak_toolchain_key(gcc, "abcd", None)
+        );
     }
 
     #[test]
