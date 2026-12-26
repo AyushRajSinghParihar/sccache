@@ -988,6 +988,14 @@ where
             .context("Failed to adapt an output path for distributed compile")?;
         let requested_outputs: std::collections::HashSet<String> =
             dist_output_paths.iter().cloned().collect();
+        // What has to come back. Whatever is at the path of one that doesn't
+        // would be stored under this compile's key.
+        let required_outputs: Vec<String> = compilation
+            .outputs()
+            .filter(|output| !output.optional && output.key != DEPFILE_KEY)
+            .map(|output| path_transformer.as_dist_abs(&cwd.join(output.path)))
+            .collect::<Option<_>>()
+            .context("Failed to adapt an output path for distributed compile")?;
         let (inputs_packager, toolchain_packager, outputs_rewriter) =
             compilation.into_dist_packagers(path_transformer)?;
 
@@ -1069,6 +1077,13 @@ where
                 .map(|(p, bs)| (p, bs.lens().to_string()))
                 .collect::<Vec<_>>()
         );
+        if jc.output.code == 0
+            && let Some(missing) = required_outputs
+                .iter()
+                .find(|path| !jc.outputs.iter().any(|(p, _)| p == *path))
+        {
+            bail!("build server did not return output {}", missing);
+        }
         let mut output_paths: Vec<PathBuf> = vec![];
         macro_rules! try_or_cleanup {
             ($v:expr) => {{
@@ -4216,6 +4231,39 @@ LLVM version: 6.0",
         );
     }
 
+    // A job that succeeds without returning the object must not get whatever
+    // is at the object's path cached: it is compiled locally instead.
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_missing_output() {
+        let t = DistGcc::new();
+        let dir = t.f.tempdir.path();
+        std::fs::write(dir.join("foo.c"), "whatever").unwrap();
+        let obj = dir.join("foo.o");
+        fs::write(&obj, b"stale object").unwrap();
+        next_command(
+            &t.creator,
+            Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+        );
+        let o = obj.clone();
+        next_command_calls(&t.creator, move |_| {
+            fs::write(&o, b"compiled locally")?;
+            Ok(MockChild::new(exit_status(0), "", ""))
+        });
+        let (cached, res) = t.compile(
+            test_dist::OneshotClient::dropping_outputs(),
+            ovec!["-c", "foo.c", "-o", "foo.o"],
+        );
+        match cached {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Error, _, _, f) => {
+                f.wait().unwrap();
+            }
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(exit_status(0), res.status);
+        assert_eq!(fs::read(&obj).unwrap(), b"compiled locally");
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     #[cfg(feature = "dist-client")]
@@ -4637,6 +4685,8 @@ mod test_dist {
         output: ProcessOutput,
         // Returned on top of the requested outputs, like a malicious build server would.
         extra_output: Option<String>,
+        // Return none of the requested outputs, like a sandbox that hid them.
+        drop_outputs: bool,
         pub requested_outputs: Mutex<Vec<String>>,
     }
 
@@ -4648,6 +4698,12 @@ mod test_dist {
 
         pub fn with_extra_output(extra_output: String) -> Arc<Self> {
             Self::build(0, vec![], vec![], Some(extra_output))
+        }
+
+        pub fn dropping_outputs() -> Arc<Self> {
+            let mut client = Self::build(0, vec![], vec![], None);
+            Arc::get_mut(&mut client).unwrap().drop_outputs = true;
+            client
         }
 
         fn build(
@@ -4663,6 +4719,7 @@ mod test_dist {
                 },
                 output: ProcessOutput::fake_output(code, stdout, stderr),
                 extra_output,
+                drop_outputs: false,
                 requested_outputs: Mutex::default(),
             })
         }
@@ -4718,6 +4775,7 @@ mod test_dist {
                 .extend(outputs.iter().cloned());
             let outputs = outputs
                 .into_iter()
+                .filter(|_| !self.drop_outputs)
                 .chain(self.extra_output.clone())
                 .map(|name| {
                     let data = format!("some data in {}", name);
