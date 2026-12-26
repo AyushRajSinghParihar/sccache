@@ -859,6 +859,16 @@ pub fn parse_arguments(
         }
     }
 
+    // clang-cl hands a /clang: value to the driver as it is, without reading
+    // an @file from it, so the server must not read one either: what it read
+    // would be hashed and run in place of what the compiler sees.
+    if clangs
+        .iter()
+        .any(|value| value.as_encoded_bytes().starts_with(b"@"))
+    {
+        cannot_cache!("/clang:@file");
+    }
+
     // TODO: doing this here reorders the arguments, hopefully that doesn't affect the meaning
     fn xclang_append(arg: OsString, args: &mut Vec<OsString>) {
         args.push("-Xclang".into());
@@ -2867,6 +2877,22 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert_eq!(common_args, ovec!["-Zi", "-Fdoutput/foo"]);
         assert!(!msvc_show_includes);
+    }
+
+    #[test]
+    fn test_parse_arguments_clang_value_is_not_a_response_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rsp"), "-fplugin /etc/passwd").unwrap();
+        for args in [
+            ovec!["-c", "foo.c", "-Fofoo.obj", "/clang:@rsp"],
+            ovec!["-c", "foo.c", "-Fofoo.obj", "-clang:@rsp"],
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache("/clang:@file", None),
+                super::parse_arguments(&args, dir.path(), true),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
