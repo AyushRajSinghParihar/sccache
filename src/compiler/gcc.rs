@@ -326,6 +326,23 @@ fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
     a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
 }
 
+/// `-march=native` and the like build for the CPU of the machine running the
+/// compiler, which nothing in the hash depends on: a cache shared between
+/// different CPUs would hand out objects built for another one.
+fn native_cpu_flag(flag: &[u8]) -> Option<&'static str> {
+    [
+        ("-march=", "-march=native"),
+        ("-mtune=", "-mtune=native"),
+        ("-mcpu=", "-mcpu=native"),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| {
+        flag.strip_prefix(prefix.as_bytes())
+            .is_some_and(|value| value == b"native" || value.starts_with(b"native+"))
+    })
+    .map(|(_, reason)| reason)
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -429,6 +446,9 @@ where
                 };
                 if passes_file {
                     cannot_cache!("@");
+                }
+                if let Some(flag) = native_cpu_flag(flag) {
+                    cannot_cache!(flag);
                 }
             }
             Argument::WithValue(_, _, ArgDisposition::Concatenated(_))
@@ -2171,6 +2191,38 @@ mod test {
                 o => {
                     panic!("Got unexpected parse result: {:?} for flag: {:?}", o, flag);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_native_cpu() {
+        for (flag, reason) in [
+            ("-march=native", "-march=native"),
+            ("-mtune=native", "-mtune=native"),
+            ("-mcpu=native", "-mcpu=native"),
+            ("-mcpu=native+nofp", "-mcpu=native"),
+        ] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag];
+            assert_eq!(
+                CompilerArguments::CannotCache(reason, None),
+                parse_arguments_(args.clone(), false),
+                "{flag}"
+            );
+            assert_eq!(
+                CompilerArguments::CannotCache(reason, None),
+                parse_arguments_clang(args, false),
+                "{flag}"
+            );
+        }
+
+        for flag in ["-march=x86-64-v3", "-mtune=generic", "-mcpu=nativeish"] {
+            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag];
+            match parse_arguments_(args, false) {
+                CompilerArguments::Ok(ParsedArguments { common_args, .. }) => {
+                    assert_eq!(common_args, ovec![flag]);
+                }
+                o => panic!("Got unexpected parse result: {o:?} for flag: {flag}"),
             }
         }
     }
