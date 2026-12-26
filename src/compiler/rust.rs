@@ -1563,6 +1563,26 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-o", PathBuf, CanBeSeparated, TooHardPath),
 ]);
 
+/// rustc parses its options with getopts, which also takes short options
+/// clustered after a value-less one (`-Olstatic=foo`) and one-letter long
+/// forms (`--l=static=foo`). `ARGS` doesn't match those spellings, so what
+/// they say (a static library to hash, a dependency file to write) would be
+/// missed. Only the value-less `-g`, `-O` and `-v` are known to be harmless.
+fn unmodeled_spelling(flag: &[u8]) -> Option<&'static str> {
+    let harmless = |options: &[u8]| options.iter().all(|c| b"gOv".contains(c));
+    if let Some(long) = flag.strip_prefix(b"--") {
+        let (name, value) = match long.iter().position(|&c| c == b'=') {
+            Some(i) => (&long[..i], Some(&long[i + 1..])),
+            None => (long, None),
+        };
+        (name.len() == 1 && !(value.is_none() && harmless(name)))
+            .then_some("one-letter long option")
+    } else {
+        let options = flag.strip_prefix(b"-")?;
+        (options.len() > 1 && !harmless(options)).then_some("clustered short options")
+    }
+}
+
 /// Split the contents of a rustc `@response` file into arguments.
 ///
 /// rustc reads response files by splitting on newlines, trimming whitespace,
@@ -1907,7 +1927,11 @@ fn parse_arguments(
                         }
                         input = Some(val.clone());
                     }
-                    Argument::UnknownFlag(_) => {}
+                    Argument::UnknownFlag(ref flag) => {
+                        if let Some(why) = unmodeled_spelling(flag.as_encoded_bytes()) {
+                            cannot_cache!(why, flag.to_string_lossy().into_owned());
+                        }
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -4168,6 +4192,33 @@ LLVM version: 15.0.2
             ]
             .map(|(key, optional)| (key.to_owned(), optional))
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_clustered_and_one_letter_long_options() {
+        let parse = |extra: &str| {
+            let mut args = lib_args(None);
+            args.push(extra.into());
+            parse_arguments(&args, ".".as_ref(), &[], TEST_HOST)
+        };
+        for (flag, reason) in [
+            ("-Olstatic=foo", "clustered short options"),
+            ("-gL/tmp", "clustered short options"),
+            ("-OCincremental=/tmp/inc", "clustered short options"),
+            ("--l=static=foo", "one-letter long option"),
+            ("--L=native=/tmp", "one-letter long option"),
+            ("--C=extra-filename=-x", "one-letter long option"),
+            ("--O=1", "one-letter long option"),
+        ] {
+            assert_eq!(
+                parse(flag),
+                CompilerArguments::CannotCache(reason, Some(flag.to_owned())),
+                "{flag}"
+            );
+        }
+        for flag in ["-O", "-g", "-v", "-gO", "--O", "--g", "--test"] {
+            assert!(matches!(parse(flag), CompilerArguments::Ok(_)), "{flag}");
+        }
     }
 
     #[test]
