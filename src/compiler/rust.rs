@@ -1763,6 +1763,7 @@ fn parse_arguments(
     let mut input = None;
     let mut output_dir = None;
     let mut crate_name = None;
+    let mut test = false;
     let mut crate_types = CrateTypes {
         rlib: false,
         staticlib: false,
@@ -1907,7 +1908,7 @@ fn parse_arguments(
                         }
                         input = Some(val.clone());
                     }
-                    Argument::UnknownFlag(_) => {}
+                    Argument::UnknownFlag(ref flag) => test |= flag == "--test",
                     _ => unreachable!(),
                 }
             }
@@ -1959,6 +1960,11 @@ fn parse_arguments(
     } = crate_types
     {
         cannot_cache!("crate-type", NO_CRATE_TYPE_PASSED.to_owned())
+    }
+    // With --test, rustc links a test executable whatever the crate type, and
+    // the linker inputs are not in the key.
+    if test {
+        cannot_cache!("--test")
     }
     let linker = if crate_types.proc_macro {
         // The linker finds a native library itself, so its contents aren't hashed.
@@ -4167,6 +4173,44 @@ LLVM version: 15.0.2
                 ("foo.pdb", true)
             ]
             .map(|(key, optional)| (key.to_owned(), optional))
+        );
+    }
+
+    #[test]
+    fn test_parse_arguments_test_with_library_crate_type() {
+        for crate_type in ["lib", "rlib", "staticlib", "lib,staticlib"] {
+            let args = ovec![
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                crate_type,
+                "--test"
+            ];
+            assert_eq!(
+                parse_arguments(&args, ".".as_ref(), &[], TEST_HOST),
+                CompilerArguments::CannotCache("--test", None),
+                "{crate_type}"
+            );
+        }
+        // A test binary without a crate type is refused as before.
+        let args = ovec![
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--test"
+        ];
+        assert_eq!(
+            parse_arguments(&args, ".".as_ref(), &[], TEST_HOST),
+            CompilerArguments::CannotCache("crate-type", Some(NO_CRATE_TYPE_PASSED.to_owned()))
         );
     }
 
