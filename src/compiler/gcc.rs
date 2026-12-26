@@ -321,6 +321,10 @@ fn resolve_path(p: &Path, depth: u32) -> PathBuf {
     }
 }
 
+fn is_time_trace_arg(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-ftime-trace")
+}
+
 /// Whether `a` and `b` name the same file, literally or through symbolic links, which may dangle.
 fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
     a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
@@ -778,6 +782,18 @@ where
         },
         Some(o) => o,
     };
+    // The trace goes to the given file, or next to the object, and isn't
+    // cached: if it lands on the object, the object would be the trace.
+    for arg in &common_args {
+        let trace = match arg.to_str() {
+            Some("-ftime-trace") => output.with_extension("json"),
+            Some(a) if a.starts_with("-ftime-trace=") => PathBuf::from(&a["-ftime-trace=".len()..]),
+            _ => continue,
+        };
+        if same_file(cwd, &trace, &output) {
+            cannot_cache!("-ftime-trace writes the trace to the object");
+        }
+    }
     if split_dwarf {
         let dwo = output.with_extension("dwo");
         if same_file(cwd, &dwo, &output) {
@@ -990,10 +1006,13 @@ fn preprocess_cmd<F, T>(
     // or CUDA `-E` writes, so the preprocessor output becomes binary data that
     // sccache can't scan for includes (#2762). The flag only changes the
     // compiled output, so it stays in the hash and the compile command.
+    // Likewise, -ftime-trace only concerns the compile: on the `-E` run, whose
+    // output is `-`, clang would write the trace to `-.json`, or replace the
+    // one at the given path with the preprocessor's.
     let common_args: Vec<&OsString> = parsed_args
         .common_args
         .iter()
-        .filter(|arg| *arg != "--offload-compress")
+        .filter(|arg| *arg != "--offload-compress" && !is_time_trace_arg(arg))
         .collect();
     cmd.args(&parsed_args.preprocessor_args)
         .args(&parsed_args.dependency_args)
@@ -2173,6 +2192,65 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_time_trace_onto_the_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("foo.c"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("foo.o", cwd.join("foo.json")).unwrap();
+        let parse = |flag: &str| {
+            let args = ovec!["-c", "foo.c", "-o", "foo.o", flag];
+            parse_arguments(&args, cwd, &ARGS[..], false, CCompilerKind::Clang)
+        };
+        let onto_object =
+            CompilerArguments::CannotCache("-ftime-trace writes the trace to the object", None);
+        assert_eq!(parse("-ftime-trace=foo.o"), onto_object);
+        assert_eq!(parse("-ftime-trace=./foo.o"), onto_object);
+        #[cfg(unix)]
+        assert_eq!(parse("-ftime-trace"), onto_object);
+        assert!(matches!(
+            parse("-ftime-trace=trace.json"),
+            CompilerArguments::Ok(_)
+        ));
+        assert!(matches!(
+            parse("-ftime-trace-granularity=50"),
+            CompilerArguments::Ok(_)
+        ));
+    }
+
+    #[test]
+    fn test_preprocess_drops_time_trace() {
+        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-ftime-trace=t.json", "-fPIC"];
+        let parsed_args = match parse_arguments_clang(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        assert!(
+            parsed_args
+                .common_args
+                .contains(&"-ftime-trace=t.json".into())
+        );
+        let mut cmd = MockCommand::default();
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            &parsed_args.arch_args,
+            Path::new("/build"),
+            true,
+            CCompilerKind::Clang,
+            true,
+            vec![],
+            language_to_gcc_arg,
+        );
+        assert!(cmd.args.contains(&"-fPIC".into()));
+        assert!(
+            !cmd.args.iter().any(|a| is_time_trace_arg(a)),
+            "{:?}",
+            cmd.args
+        );
     }
 
     #[test]
