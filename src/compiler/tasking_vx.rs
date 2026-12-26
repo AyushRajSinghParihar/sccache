@@ -223,6 +223,11 @@ where
                     if is_abbreviated_long_option(flag) {
                         cannot_cache!("abbreviated long option");
                     }
+                    // -E with flags (-Em, -Ec, ...) preprocesses too, and the
+                    // output would be stored as the object.
+                    if flag.as_encoded_bytes().starts_with(b"-E") {
+                        cannot_cache!("-E");
+                    }
                 }
                 _ => unreachable!(),
             },
@@ -729,6 +734,17 @@ mod test {
             CompilerArguments::NotCompilation,
             parse_arguments_(stringvec!["--link-only", "foo.o", "-o", "foo.so", "bar.o"])
         );
+    }
+
+    #[test]
+    fn test_parse_preprocess_with_flags_is_cannot_cache() {
+        for flag in ["-E", "-Em", "-Ec", "-Ecmp"] {
+            assert_eq!(
+                CompilerArguments::CannotCache("-E", None),
+                parse_arguments_(stringvec![flag, "-c", "foo.c", "-o", "foo.o"]),
+                "{flag}"
+            );
+        }
     }
 
     #[test]
