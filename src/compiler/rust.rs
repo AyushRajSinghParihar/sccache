@@ -1861,12 +1861,19 @@ fn parse_arguments(
                     // likely faster than a cache hit. See #236.
                     ("incremental", Some(_)) if cache_incremental(env_vars) => {}
                     ("incremental", _) => cannot_cache!("incremental"),
+                    // Nothing in the hash depends on the CPU of this machine.
+                    ("target-cpu", Some(value)) if value == "native" => {
+                        cannot_cache!("target-cpu=native")
+                    }
                     (_, _) => (),
                 }
             }
             Some(Unstable(ArgUnstable { opt, value })) => match value.as_deref() {
                 Some("y") | Some("yes") | Some("on") | None if opt == "profile" => {
                     gcno = true;
+                }
+                Some("native") if opt.replace('_', "-") == "tune-cpu" => {
+                    cannot_cache!("tune-cpu=native")
                 }
                 _ => (),
             },
@@ -4168,6 +4175,37 @@ LLVM version: 15.0.2
             ]
             .map(|(key, optional)| (key.to_owned(), optional))
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_native_cpu() {
+        let parse = |extra: &[&str]| {
+            let mut args = lib_args(None);
+            args.extend(extra.iter().map(OsString::from));
+            parse_arguments(&args, ".".as_ref(), &[], TEST_HOST)
+        };
+        for (extra, reason) in [
+            (&["-C", "target-cpu=native"][..], "target-cpu=native"),
+            (&["-Ctarget_cpu=native"], "target-cpu=native"),
+            (&["--codegen=target-cpu=native"], "target-cpu=native"),
+            (&["-Z", "tune-cpu=native"], "tune-cpu=native"),
+            (&["-Ztune_cpu=native"], "tune-cpu=native"),
+        ] {
+            assert_eq!(
+                parse(extra),
+                CompilerArguments::CannotCache(reason, None),
+                "{extra:?}"
+            );
+        }
+        for extra in [
+            &["-C", "target-cpu=x86-64-v3"][..],
+            &["-Z", "tune-cpu=generic"],
+        ] {
+            assert!(
+                matches!(parse(extra), CompilerArguments::Ok(_)),
+                "{extra:?}"
+            );
+        }
     }
 
     #[test]
