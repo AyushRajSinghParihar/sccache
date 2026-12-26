@@ -1005,16 +1005,21 @@ pub fn parse_arguments(
     };
     let mut outputs = HashMap::new();
     match output_arg {
-        // If output file name is not given, use default naming rule
-        None => {
-            outputs.insert(
-                "obj",
-                ArtifactDescriptor {
-                    path: Path::new(&input).with_extension("obj"),
-                    optional: false,
-                },
-            );
-        }
+        // If output file name is not given, use default naming rule: like
+        // cl, the input's file name in the working directory, not next to the
+        // input.
+        None => match Path::new(&input).file_name() {
+            Some(name) => {
+                outputs.insert(
+                    "obj",
+                    ArtifactDescriptor {
+                        path: Path::new(name).with_extension("obj"),
+                        optional: false,
+                    },
+                );
+            }
+            None => cannot_cache!("invalid input file"),
+        },
         Some(o) => {
             if o.as_os_str()
                 .to_string_lossy()
@@ -2065,6 +2070,28 @@ mod test {
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
         assert!(!msvc_show_includes);
+    }
+
+    // Like cl, the default object goes in the working directory.
+    #[test]
+    fn test_parse_arguments_default_name_in_cwd() {
+        for input in [
+            "src/auth.c",
+            "src\\auth.c",
+            "/abs/src/auth.c",
+            "-Tcsrc/auth.c",
+        ] {
+            let ParsedArguments { outputs, .. } = match parse_arguments(ovec!["-c", input]) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result for {input}: {:?}", o),
+            };
+            #[cfg(not(windows))]
+            if input.contains('\\') {
+                // Not a separator here.
+                continue;
+            }
+            assert_eq!(outputs["obj"].path, PathBuf::from("auth.obj"), "{input}");
+        }
     }
 
     #[test]
