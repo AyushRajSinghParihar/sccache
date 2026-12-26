@@ -3125,6 +3125,76 @@ LLVM version: 6.0",
         });
     }
 
+    // `-frewrite-includes` leaves `#embed` in its output: the compile is
+    // preprocessed fully instead, and that output is what gets hashed.
+    #[test]
+    fn test_rewrite_includes_only_embed_preprocesses_fully() {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(cwd.join("foo.c"), "whatever").unwrap();
+
+        let key = |rewritten: &str, full: &str| {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"19.0.0\"",
+                    "",
+                )),
+            );
+            let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+                .wait()
+                .unwrap()
+                .0;
+            let rewrites = Arc::new(std::sync::Mutex::new(vec![]));
+            for output in [rewritten.to_owned(), full.to_owned()] {
+                let rewrites = rewrites.clone();
+                next_command_calls(&creator, move |args| {
+                    rewrites
+                        .lock()
+                        .unwrap()
+                        .push(args.iter().any(|a| a == "-frewrite-includes"));
+                    Ok(MockChild::new(exit_status(0), output.clone(), ""))
+                });
+            }
+            let mut hasher =
+                match c.parse_arguments(&ovec!["-c", "foo.c", "-o", "foo.o"], ".".as_ref(), &[]) {
+                    CompilerArguments::Ok(h) => h,
+                    o => panic!("Bad result from parse_arguments: {:?}", o),
+                };
+            let key = hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    true,
+                    Arc::new(MockStorage::new(None, false)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key;
+            let rewrites = rewrites.lock().unwrap().clone();
+            (key, rewrites)
+        };
+
+        let embed = "const char d[] = {\n#embed \"data.bin\"\n};\n";
+        let (a, rewrites) = key(embed, "const char d[] = {1, 2};\n");
+        assert_eq!(rewrites, [true, false]);
+        let (b, _) = key(embed, "const char d[] = {1, 3};\n");
+        assert_ne!(a, b, "a changed embedded file changes the key");
+
+        // Without `#embed`, the rewritten output is used.
+        let (_, rewrites) = key("int x;\n", "unused");
+        assert_eq!(rewrites, [true]);
+    }
+
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
     fn test_assembler_affects_hash(preprocessor_cache_mode: bool) {

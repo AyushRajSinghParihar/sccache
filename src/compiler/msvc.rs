@@ -1256,7 +1256,7 @@ fn preprocess_cmd<T>(
         cmd.arg("/WX-");
     }
 
-    if rewrite_includes_only && is_clang {
+    if rewrite_includes_only && is_clang && !parsed_args.suppress_rewrite_includes_only {
         cmd.arg("-clang:-frewrite-includes");
     }
 

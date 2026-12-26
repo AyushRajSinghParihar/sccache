@@ -548,6 +548,8 @@ where
             tree_root.clone()
         };
 
+        // Set if the compile has to be fully preprocessed after all.
+        let mut parsed_args = Cow::Borrowed(&self.parsed_args);
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
                 && cache_control == CacheControl::Default
@@ -617,6 +619,31 @@ where
                     use_preprocessor_cache_mode,
                 )
                 .await;
+            // Rewriting includes leaves `#embed` as it is, and nothing hashes
+            // the embedded file: preprocess fully instead.
+            let result = match result {
+                Ok(output)
+                    if rewrite_includes_only
+                        && !parsed_args.suppress_rewrite_includes_only
+                        && has_embed_directive(&output.stdout) =>
+                {
+                    debug!("[{out_pretty}]: #embed in the output, preprocessing fully");
+                    parsed_args.to_mut().suppress_rewrite_includes_only = true;
+                    self.compiler
+                        .preprocess(
+                            creator,
+                            &self.executable,
+                            &parsed_args,
+                            &cwd,
+                            &env_vars,
+                            may_dist,
+                            rewrite_includes_only,
+                            use_preprocessor_cache_mode,
+                        )
+                        .await
+                }
+                result => result,
+            };
             let result = result.map_err(|e| {
                 debug!("[{}]: preprocessor failed: {:?}", out_pretty, e);
                 e
@@ -758,7 +785,7 @@ where
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
-                parsed_args: self.parsed_args.clone(),
+                parsed_args: parsed_args.into_owned(),
                 is_locally_preprocessed: true,
                 preprocessor_stderr,
                 #[cfg(feature = "dist-client")]
@@ -1082,6 +1109,23 @@ fn process_preprocessor_line(
     // Everything of interest between hash_start and start has been hashed now.
     hash_start = start;
     Ok(ControlFlow::Continue((start, hash_start)))
+}
+
+/// Whether preprocessor output has an `#embed` directive left in it.
+fn has_embed_directive(output: &[u8]) -> bool {
+    output.split(|&b| b == b'\n').any(|line| {
+        let line = line.trim_ascii_start();
+        let Some(rest) = line.strip_prefix(b"#") else {
+            return false;
+        };
+        rest.trim_ascii_start()
+            .strip_prefix(b"embed")
+            .is_some_and(|after| {
+                after
+                    .first()
+                    .is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            })
+    })
 }
 
 /// Undo the escaping that GCC and Clang apply to the file name in a line
@@ -2414,6 +2458,16 @@ int value;
             fs_impl,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_has_embed_directive() {
+        assert!(has_embed_directive(b"int x;\n#embed \"data.bin\"\n"));
+        assert!(has_embed_directive(b"  #  embed <data.bin> limit(4)"));
+        assert!(has_embed_directive(b"#embed"));
+        assert!(!has_embed_directive(b"#embedded \"x\"\n"));
+        assert!(!has_embed_directive(b"int embed;\n# 1 \"embed.h\"\n"));
+        assert!(!has_embed_directive(b""));
     }
 
     #[test]
